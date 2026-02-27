@@ -22,7 +22,7 @@ import {
   writeCache,
 } from "./web-shared.js";
 
-const SEARCH_PROVIDERS = ["brave", "perplexity", "grok", "gemini", "kimi"] as const;
+const SEARCH_PROVIDERS = ["brave", "perplexity", "grok", "gemini", "kimi", "searxng"] as const;
 const DEFAULT_SEARCH_COUNT = 5;
 const MAX_SEARCH_COUNT = 10;
 
@@ -41,6 +41,8 @@ const KIMI_WEB_SEARCH_TOOL = {
   type: "builtin_function",
   function: { name: "$web_search" },
 } as const;
+
+const DEFAULT_SEARXNG_BASE_URL = "http://localhost:8888";
 
 const SEARCH_CACHE = new Map<string, CacheEntry<Record<string, unknown>>>();
 const BRAVE_FRESHNESS_SHORTCUTS = new Set(["pd", "pw", "pm", "py"]);
@@ -167,6 +169,24 @@ type KimiMessage = {
   content?: string;
   reasoning_content?: string;
   tool_calls?: KimiToolCall[];
+};
+
+type SearXNGConfig = {
+  baseUrl?: string;
+  engines?: string;
+  language?: string;
+};
+
+type SearXNGSearchResponse = {
+  query: string;
+  number_of_results: number;
+  results: Array<{
+    title?: string;
+    url?: string;
+    content?: string;
+    engine?: string;
+    publishedDate?: string;
+  }>;
 };
 
 type KimiSearchResponse = {
@@ -326,6 +346,14 @@ function missingSearchKeyPayload(provider: (typeof SEARCH_PROVIDERS)[number]) {
       docs: "https://docs.openclaw.ai/tools/web",
     };
   }
+  if (provider === "searxng") {
+    return {
+      error: "missing_searxng_config",
+      message:
+        "web_search (searxng) needs a baseUrl. Configure tools.web.search.searxng.baseUrl (e.g., 'http://10.0.0.155:8888').",
+      docs: "https://docs.openclaw.ai/tools/web",
+    };
+  }
   return {
     error: "missing_brave_api_key",
     message: `web_search needs a Brave Search API key. Run \`${formatCliCommand("openclaw configure --section web")}\` to store it, or set BRAVE_API_KEY in the Gateway environment.`,
@@ -352,6 +380,9 @@ function resolveSearchProvider(search?: WebSearchConfig): (typeof SEARCH_PROVIDE
   }
   if (raw === "brave") {
     return "brave";
+  }
+  if (raw === "searxng") {
+    return "searxng";
   }
 
   // Auto-detect provider from available API keys (priority order)
@@ -395,6 +426,12 @@ function resolveSearchProvider(search?: WebSearchConfig): (typeof SEARCH_PROVIDE
         'web_search: no provider configured, auto-detected "grok" from available API keys',
       );
       return "grok";
+    }
+    // 6. SearXNG - always available if baseUrl configured
+    const searxngConfig = resolveSearXNGConfig(search);
+    if (searxngConfig.baseUrl) {
+      logVerbose('web_search: no provider configured, auto-detected "searxng" from config');
+      return "searxng";
     }
   }
 
@@ -573,6 +610,33 @@ function resolveKimiBaseUrl(kimi?: KimiConfig): string {
   const fromConfig =
     kimi && "baseUrl" in kimi && typeof kimi.baseUrl === "string" ? kimi.baseUrl.trim() : "";
   return fromConfig || DEFAULT_KIMI_BASE_URL;
+}
+
+function resolveSearXNGConfig(search?: WebSearchConfig): SearXNGConfig {
+  if (!search || typeof search !== "object") {
+    return {};
+  }
+  const searxng = "searxng" in search ? search.searxng : undefined;
+  if (!searxng || typeof searxng !== "object") {
+    return {};
+  }
+  return searxng as SearXNGConfig;
+}
+
+function resolveSearXNGBaseUrl(searxng?: SearXNGConfig): string {
+  const fromConfig =
+    searxng && "baseUrl" in searxng && typeof searxng.baseUrl === "string"
+      ? searxng.baseUrl.trim()
+      : "";
+  return fromConfig || DEFAULT_SEARXNG_BASE_URL;
+}
+
+function resolveSearXNGEngines(searxng?: SearXNGConfig): string | undefined {
+  return searxng?.engines?.trim() || undefined;
+}
+
+function resolveSearXNGLanguage(searxng?: SearXNGConfig): string | undefined {
+  return searxng?.language?.trim() || undefined;
 }
 
 function resolveGeminiConfig(search?: WebSearchConfig): GeminiConfig {
@@ -1135,6 +1199,62 @@ async function runKimiSearch(params: {
   };
 }
 
+async function runSearXNGSearch(params: {
+  query: string;
+  baseUrl: string;
+  engines?: string;
+  language?: string;
+  timeoutSeconds: number;
+}): Promise<{
+  results: Array<{
+    title: string;
+    url: string;
+    description: string;
+    published?: string;
+    engine?: string;
+  }>;
+}> {
+  const url = new URL(`${params.baseUrl}/search`);
+  url.searchParams.set("q", params.query);
+  url.searchParams.set("format", "json");
+  if (params.engines) {
+    url.searchParams.set("engines", params.engines);
+  }
+  if (params.language) {
+    url.searchParams.set("language", params.language);
+  }
+
+  return withTrustedWebSearchEndpoint(
+    {
+      url: url.toString(),
+      timeoutSeconds: params.timeoutSeconds,
+      init: {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+        },
+      },
+    },
+    async (res) => {
+      if (!res.ok) {
+        const detailResult = await readResponseText(res, { maxBytes: 64_000 });
+        throw new Error(`SearXNG error (${res.status}): ${detailResult.text || res.statusText}`);
+      }
+
+      const data = (await res.json()) as SearXNGSearchResponse;
+      const results = (data.results ?? []).map((entry) => ({
+        title: entry.title ?? "",
+        url: entry.url ?? "",
+        description: entry.content ?? "",
+        published: entry.publishedDate || undefined,
+        engine: entry.engine || undefined,
+      }));
+
+      return { results };
+    },
+  );
+}
+
 async function runWebSearch(params: {
   query: string;
   count: number;
@@ -1153,6 +1273,9 @@ async function runWebSearch(params: {
   geminiModel?: string;
   kimiBaseUrl?: string;
   kimiModel?: string;
+  searxngBaseUrl?: string;
+  searxngEngines?: string;
+  searxngLanguage?: string;
 }): Promise<Record<string, unknown>> {
   const cacheKey = normalizeCacheKey(
     params.provider === "brave"
@@ -1163,7 +1286,9 @@ async function runWebSearch(params: {
           ? `${params.provider}:${params.query}:${params.kimiBaseUrl ?? DEFAULT_KIMI_BASE_URL}:${params.kimiModel ?? DEFAULT_KIMI_MODEL}`
           : params.provider === "gemini"
             ? `${params.provider}:${params.query}:${params.geminiModel ?? DEFAULT_GEMINI_MODEL}`
-            : `${params.provider}:${params.query}:${params.grokModel ?? DEFAULT_GROK_MODEL}:${String(params.grokInlineCitations ?? false)}`,
+            : params.provider === "searxng"
+              ? `${params.provider}:${params.query}:${params.searxngBaseUrl ?? DEFAULT_SEARXNG_BASE_URL}:${params.searxngEngines ?? "default"}`
+              : `${params.provider}:${params.query}:${params.grokModel ?? DEFAULT_GROK_MODEL}:${String(params.grokInlineCitations ?? false)}`,
   );
   const cached = readCache(SEARCH_CACHE, cacheKey);
   if (cached) {
@@ -1281,6 +1406,38 @@ async function runWebSearch(params: {
     return payload;
   }
 
+  if (params.provider === "searxng") {
+    const { results } = await runSearXNGSearch({
+      query: params.query,
+      baseUrl: params.searxngBaseUrl ?? DEFAULT_SEARXNG_BASE_URL,
+      engines: params.searxngEngines,
+      language: params.searxngLanguage,
+      timeoutSeconds: params.timeoutSeconds,
+    });
+
+    const payload = {
+      query: params.query,
+      provider: params.provider,
+      count: results.length,
+      tookMs: Date.now() - start,
+      externalContent: {
+        untrusted: true,
+        source: "web_search",
+        provider: params.provider,
+        wrapped: true,
+      },
+      results: results.map((r) => ({
+        title: r.title ? wrapWebContent(r.title, "web_search") : "",
+        url: r.url,
+        description: r.description ? wrapWebContent(r.description, "web_search") : "",
+        published: r.published,
+        engine: r.engine,
+      })),
+    };
+    writeCache(SEARCH_CACHE, cacheKey, payload, params.cacheTtlMs);
+    return payload;
+  }
+
   if (params.provider !== "brave") {
     throw new Error("Unsupported web search provider.");
   }
@@ -1369,6 +1526,7 @@ export function createWebSearchTool(options?: {
   const grokConfig = resolveGrokConfig(search);
   const geminiConfig = resolveGeminiConfig(search);
   const kimiConfig = resolveKimiConfig(search);
+  const searxngConfig = resolveSearXNGConfig(search);
 
   const description =
     provider === "perplexity"
@@ -1379,7 +1537,9 @@ export function createWebSearchTool(options?: {
           ? "Search the web using Kimi by Moonshot. Returns AI-synthesized answers with citations from native $web_search."
           : provider === "gemini"
             ? "Search the web using Gemini with Google Search grounding. Returns AI-synthesized answers with citations from Google Search."
-            : "Search the web using Brave Search API. Supports region-specific and localized search via country and language parameters. Returns titles, URLs, and snippets for fast research.";
+            : provider === "searxng"
+              ? "Search the web using your local SearXNG instance. Free, private, unlimited searches with no API key required. Returns titles, URLs, and snippets."
+              : "Search the web using Brave Search API. Supports region-specific and localized search via country and language parameters. Returns titles, URLs, and snippets for fast research.";
 
   return {
     label: "Web Search",
@@ -1398,9 +1558,16 @@ export function createWebSearchTool(options?: {
               ? resolveKimiApiKey(kimiConfig)
               : provider === "gemini"
                 ? resolveGeminiApiKey(geminiConfig)
-                : resolveSearchApiKey(search);
+                : provider === "searxng"
+                  ? resolveSearXNGBaseUrl(searxngConfig) || undefined
+                  : resolveSearchApiKey(search);
 
-      if (!apiKey) {
+      // For SearXNG, check baseUrl instead of API key
+      if (provider === "searxng") {
+        if (!apiKey) {
+          return jsonResult(missingSearchKeyPayload(provider));
+        }
+      } else if (!apiKey) {
         return jsonResult(missingSearchKeyPayload(provider));
       }
       const params = args as Record<string, unknown>;
@@ -1470,6 +1637,9 @@ export function createWebSearchTool(options?: {
         geminiModel: resolveGeminiModel(geminiConfig),
         kimiBaseUrl: resolveKimiBaseUrl(kimiConfig),
         kimiModel: resolveKimiModel(kimiConfig),
+        searxngBaseUrl: resolveSearXNGBaseUrl(searxngConfig),
+        searxngEngines: resolveSearXNGEngines(searxngConfig),
+        searxngLanguage: resolveSearXNGLanguage(searxngConfig),
       });
       return jsonResult(result);
     },
